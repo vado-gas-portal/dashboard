@@ -211,9 +211,9 @@ function cdcmsSheets(type,rows,batch){
     return [['Sheet1',ws(a)]];
   }
   if(type==='DS'){
-    const a=[['Sl','Request ID','Distributor Code','Distributor Name','Consumer No','Consumer Name','Ration Card No','Ration card no. in CDCMS','Reason','Person #','Name to deseed','Member Sl (old card)','Aadhaar digits','Batch']];
-    let sl=0;rows.forEach(r=>{const rc=fval(r,/new ration card|ration card number|^ration card no(?!.*cdcms)/i),rcc=fval(r,/in cdcms/i),why=fval(r,/reason/i);
-      (r.persons.length?r.persons:[{n:'',name:'',serial:'',aadhaar:''}]).forEach(p=>a.push([++sl,r.id,numOr(r.code),r.dist,numOr(r.consNo),r.consName,rc,rcc,why,p.n,p.name,p.serial,p.aadhaar,batch]))});
+    const a=[['Sl','Request ID','Distributor Code','Distributor Name','Consumer No','Consumer Name','Latest Ration Card No','Ration card no. in CDCMS','Reason','Remarks','Person #','Name to deseed','Member Sl (old card)','Aadhaar digits','Batch']];
+    let sl=0;rows.forEach(r=>{const rc=fval(r,/^latest ration card|^new ration card/i),rcc=fval(r,/in cdcms/i),why=fval(r,/^reason/i),rem=fval(r,/^other reason/i)||'Family Split';
+      (r.persons.length?r.persons:[{n:'',name:'',serial:'',aadhaar:''}]).forEach(p=>a.push([++sl,r.id,numOr(r.code),r.dist,numOr(r.consNo),r.consName,rc,rcc,why,rem,p.n,p.name,p.serial,p.aadhaar,batch]))});
     return [['Deseed list',ws(a)]];
   }
   const keys=[];rows.forEach(r=>r.fields.forEach(f=>{if(!keys.includes(f[0]))keys.push(f[0])}));
@@ -369,8 +369,8 @@ async function buildDsReport(o){
   if(!res.rows.length){toast('No Aadhaar Deseed requests for this selection.');return}
   await run('Preparing Excel and ZIP…',async()=>{
     await loadScript(XLSX_URL);await loadScript(ZIP_URL);
-    const DOCS=[['New_RC','New RC copy'],['Old_RC','Old RC copy'],['Aadhaar','Aadhaar copy'],['CDCMS_Screenshot','CDCMS screenshot'],['Correct_Aadhaar','Correct Aadhaar']];
-    const head=['Sl','Request ID','Received on','District','Distributor Code','Distributor','Consumer No','Consumer Name','Old RC No','New RC No','RC in CDCMS',
+    const DOCS=[['New_RC','Latest RC copy'],['Old_RC','Old RC copy'],['Aadhaar','Aadhaar copy'],['CDCMS_Screenshot','CDCMS screenshot'],['Correct_Aadhaar','Correct Aadhaar']];
+    const head=['Sl','Request ID','Received on','District','Distributor Code','Distributor','Consumer No','Consumer Name','Old RC No','Latest RC No','RC in CDCMS',
       'Reason','Other details','Persons','Status','SO Remarks','Last Updated'].concat(DOCS.map(d=>d[1]),['Folder']);
     const base=n=>n.split('/').pop();
     const aoa=[head].concat(res.rows.map((r,i)=>[i+1,r.id,r.received,r.district,r.code,r.dist,r.consNo,r.consName,r.oldRc,r.newRc,r.rcCdcms,r.reason,r.other,
@@ -382,7 +382,7 @@ async function buildDsReport(o){
       const a=XLSX.utils.encode_cell({r:i+1,c:c0+DOCS.length});if(o.files&&ws[a]&&ws[a].v)ws[a].l={Target:'Files/'+r.id.replace(/[^\w-]+/g,'_')+'/',Tooltip:'Open folder of this request'};
     });
     ws['!cols']=[5,14,16,12,11,28,11,26,18,18,14,18,24,8,14,28,16,22,22,22,20,18,12].map(w=>({wch:w}));
-    const wp=XLSX.utils.aoa_to_sheet([['Sl','Request ID','Distributor Code','Distributor','Consumer No','Consumer Name','New RC No','Person #','Name','Member Sl (old card)','Aadhaar (digits)','Reason','Status']]
+    const wp=XLSX.utils.aoa_to_sheet([['Sl','Request ID','Distributor Code','Distributor','Consumer No','Consumer Name','Latest RC No','Person #','Name','Member Sl (old card)','Aadhaar (digits)','Reason','Status']]
       .concat(res.persons.map((p,i)=>[i+1,p.id,p.code,p.dist,p.consNo,p.consName,p.newRc,p.n,p.name,p.serial,p.aadhaar,p.reason,p.status])));
     wp['!cols']=[5,14,11,28,11,26,18,8,26,14,12,18,14].map(w=>({wch:w}));
     const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,ws,'Requests');XLSX.utils.book_append_sheet(wb,wp,'Persons');
