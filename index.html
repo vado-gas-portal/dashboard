@@ -52,6 +52,9 @@ header.bar small{display:block;font-weight:400;opacity:.85;font-size:12.5px}
 .list{display:flex;flex-direction:column;gap:8px}
 .item{background:var(--card);border:1px solid var(--line);border-radius:10px}
 .item.open{border-color:var(--brand)}
+.qrow{display:flex;align-items:center}.qrow>input{margin:0 0 0 14px;width:18px;height:18px;flex:none}.qrow>.row{flex:1}
+.btn.violet{background:#6d4bd8;border-color:#6d4bd8;color:#fff}
+.batches{display:grid;gap:8px;margin:10px 0}.batch{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;padding:10px 14px}
 .row{display:grid;grid-template-columns:96px 1fr auto;gap:4px 12px;align-items:center;width:100%;text-align:left;background:none;border:0;padding:12px 14px;cursor:pointer}
 .row .d{font-size:13px;color:var(--muted)}
 .row .who b{display:block}
@@ -109,8 +112,8 @@ table.stab td:not(:first-child),table.stab th:not(:first-child){text-align:cente
 const API_URL='https://script.google.com/macros/s/AKfycbxCT6TIdb7_J7KDwdFtGyEc4bMsaxOaVnlaGr_8zPvZePmPdAN4931zBgiu1PXH8Q7Crg/exec';
 const TYPES=['DS','MDM','PNG','SV','UB','RC'];
 const ACTIONS={
-  DS:[['complete','Deseeded in CDCMS','green'],['modify','Send for modification','warn'],['already','Already deseeded','primary'],['reject','Reject','danger']],
-  _:[['process','Under process',''],['complete','Completed','green'],['modify','Send for modification','warn'],['hold','On hold',''],['reject','Reject','danger']]
+  DS:[['queue','Queue for CDCMS','violet'],['complete','Deseeded in CDCMS','green'],['modify','Send for modification','warn'],['already','Already deseeded','primary'],['reject','Reject','danger']],
+  _:[['queue','Queue for CDCMS','violet'],['process','Under process',''],['complete','Completed','green'],['modify','Send for modification','warn'],['hold','On hold',''],['reject','Reject','danger']]
 };
 const NEED_REMARKS={modify:'Remarks for the distributor (what to correct)',already:'Remarks',reject:'Reason for rejection',hold:'Reason for hold'};
 const DEFAULT_REMARK={already:'Already deseeded in CDCMS'};
@@ -123,7 +126,7 @@ const QUICK={PNG:{complete:[QR_PNG.a],reject:[QR_PNG.b,QR_PNG.d],modify:[QR_PNG.
 const $=s=>document.querySelector(s);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let token=null;try{token=sessionStorage.getItem('so_dash_token')}catch(e){}
-const st={view:'home',sum:null,type:null,data:null,tab:'pending',q:'',open:null,period:'90'};
+const st={view:'home',sum:null,type:null,data:null,tab:'pending',q:'',open:null,period:'90',sel:new Set()};
 
 function setToken(t){token=t;try{t?sessionStorage.setItem('so_dash_token',t):sessionStorage.removeItem('so_dash_token')}catch(e){}}
 function toast(m,ms){const t=$('#toast');t.textContent=m;t.style.display='block';clearTimeout(toast.h);toast.h=setTimeout(()=>t.style.display='none',ms||3500)}
@@ -153,7 +156,7 @@ function homeView(){
   const s=st.sum;if(!s)return bar()+'<div class="wrap"><p class="muted">Loading…</p></div>';
   const tiles=TYPES.map(k=>{const t=s.types[k]||{};return `<button class="card tile" data-a="open" data-v="${k}">
     <span class="t">${esc(t.name||k)}</span><span class="n">${t.error?'–':t.pending}</span>
-    <span class="muted small">${t.error?esc(t.error):`pending${t.returned?` · ${t.returned} returned`:''}${t.pending?` · oldest ${t.oldest} d`:''}`}</span></button>`}).join('');
+    <span class="muted small">${t.error?esc(t.error):`pending${t.queued?` · ${t.queued} queued for CDCMS`:''}${t.returned?` · ${t.returned} returned`:''}${t.pending?` · oldest ${t.oldest} d`:''}`}</span></button>`}).join('');
   return bar()+`<div class="wrap"><div class="tiles"><button class="card tile sum" data-a="summary"><span><span class="t" style="font-size:17px">Summary</span><br>
     <span class="muted small">Requests received and processed in each category – filter by period, district and distributor</span></span><span class="btn primary">Open</span></button>${tiles}
     <a class="card tile" href="${esc(s.jobs)}" target="_blank" rel="noopener" style="text-decoration:none;color:inherit"><span class="t">CDCMS Pending Jobs</span>
@@ -161,7 +164,7 @@ function homeView(){
 }
 function statusChip(r){
   const m={'Received':'c-brand','Edited by distributor':'c-teal','Under Process':'c-violet','Approved':'c-green','On Hold':'c-amber',
-    'Returned for modification':'c-amber','Completed':'c-green','Already deseeded':'c-green','Rejected':'c-red'};
+    'Returned for modification':'c-amber','Queued for CDCMS':'c-violet','Completed':'c-green','Already deseeded':'c-green','Rejected':'c-red'};
   return `<span class="chip ${m[r.status]||''}">${esc(r.status==='Edited by distributor'?'Edited':r.status)}</span>`;
 }
 function flagChip(f){
@@ -176,11 +179,82 @@ function filtered(){
   if(q)rows=rows.filter(r=>[r.id,r.code,r.dist,r.consNo,r.consName,r.remarks].join(' ').toLowerCase().includes(q));
   return st.tab==='pending'?rows:rows.slice().reverse();
 }
+/* ---------- CDCMS queue ---------- */
+function queueBar(d){
+  const q=d.rows.filter(r=>r.bucket==='queue'),n=st.sel.size,bs={};
+  q.forEach(r=>{if(r.batch)bs[r.batch]=(bs[r.batch]||0)+1});
+  const fmt={UB:'unblock bot format',PNG:'unblock bot format',MDM:'NDE Limit bookmarklet format'}[d.type]||'work list';
+  return `<div class="card" style="padding:12px 14px;margin-bottom:10px"><div class="acts" style="border:0;margin:0;padding:0;align-items:center">
+    <button class="btn" data-a="selNew">Select not downloaded</button><button class="btn" data-a="selAll">Select all</button><button class="btn" data-a="selNone">Clear</button>
+    <button class="btn primary" data-a="cdcmsXl"${n&&d.edit?'':' disabled'}>Download Excel for CDCMS (${n})</button></div>
+    <p class="muted small" style="margin:8px 0 0">Excel in ${fmt}. Each download gets a batch number; after updating CDCMS, close the batch below.</p></div>
+    ${Object.keys(bs).length?`<div class="batches">${Object.keys(bs).sort().map(b=>`<div class="card batch"><span><b>${esc(b)}</b> <span class="muted small">${bs[b]} request${bs[b]>1?'s':''} waiting</span></span>
+      ${d.edit?`<button class="btn green" data-a="cdcmsDone" data-v="${esc(b)}">Mark batch as done…</button>`:''}</div>`).join('')}</div>`:''}`;
+}
+const fval=(r,re)=>{const f=r.fields.find(x=>re.test(x[0]));return f?f[1]:''};
+const numOr=v=>/^\d+$/.test(String(v))?Number(v):v;
+function cdcmsSheets(type,rows,batch){
+  const ws=a=>XLSX.utils.aoa_to_sheet(a);
+  if(type==='UB'||type==='PNG'){
+    const data=[['Distributor Code','Consumer No','Action (B/U)','Reason','Remarks']],det=[['Request ID','Distributor Code','Distributor Name','Consumer No','Consumer Name','Batch','SO Remarks']];
+    rows.forEach(r=>{let reason,rem;
+      if(type==='PNG'){const cgd=fval(r,/cgd|city gas|gas distribution/i);reason='Not having PNG Connection';rem='Temporary unblock - PNG registration ('+r.id+(cgd?', '+cgd:'')+')'}
+      else{reason=fval(r,/^unblock reason/i)||'Other';const other=fval(r,/^other reason/i);rem='Unblock - '+r.id+(reason==='Other'&&other?' - '+other:'')}
+      if(r.remarks)rem+=' - '+r.remarks;
+      data.push([numOr(r.code),numOr(r.consNo),'U',reason,rem.slice(0,250)]);
+      det.push([r.id,r.code,r.dist,r.consNo,r.consName,batch,r.remarks])});
+    return [['Data',ws(data)],['Details',ws(det)]];
+  }
+  if(type==='MDM'){
+    const a=[['Consumer','Distributor Code','Limit','Remarks']];
+    rows.forEach(r=>a.push([numOr(r.consNo),numOr(r.code),numOr(fval(r,/limit/i)),'MDM']));
+    return [['Sheet1',ws(a)]];
+  }
+  if(type==='DS'){
+    const a=[['Sl','Request ID','Distributor Code','Distributor Name','Consumer No','Consumer Name','Ration Card No','Ration card no. in CDCMS','Reason','Person #','Name to deseed','Member Sl (old card)','Aadhaar digits','Batch']];
+    let sl=0;rows.forEach(r=>{const rc=fval(r,/new ration card|ration card number|^ration card no(?!.*cdcms)/i),rcc=fval(r,/in cdcms/i),why=fval(r,/reason/i);
+      (r.persons.length?r.persons:[{n:'',name:'',serial:'',aadhaar:''}]).forEach(p=>a.push([++sl,r.id,numOr(r.code),r.dist,numOr(r.consNo),r.consName,rc,rcc,why,p.n,p.name,p.serial,p.aadhaar,batch]))});
+    return [['Deseed list',ws(a)]];
+  }
+  const keys=[];rows.forEach(r=>r.fields.forEach(f=>{if(!keys.includes(f[0]))keys.push(f[0])}));
+  const a=[['Request ID','Distributor Code','Distributor Name','Consumer No','Consumer Name'].concat(keys,['SO Remarks','Batch'])];
+  rows.forEach(r=>a.push([r.id,numOr(r.code),r.dist,numOr(r.consNo),r.consName].concat(keys.map(k=>fval(r,new RegExp('^'+k.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'$'))),[r.remarks,batch])));
+  return [['Work list',ws(a)]];
+}
+async function cdcmsDownload(){
+  const d=st.data,rows=d.rows.filter(r=>r.bucket==='queue'&&st.sel.has(r.row+'|'+r.id));
+  if(!rows.length)return;
+  await run('Preparing Excel…',()=>loadScript(XLSX_URL));
+  const res=await run('Creating batch…',()=>call('dashCdcmsBatch',token,d.type,rows.map(r=>({row:r.row,id:r.id}))));
+  const wb=XLSX.utils.book_new();cdcmsSheets(d.type,rows,res.batch).forEach(([n,w])=>XLSX.utils.book_append_sheet(wb,w,n));
+  XLSX.writeFile(wb,res.batch+'.xlsx');
+  rows.forEach(r=>{r.batch=res.batch});st.sel.clear();render();
+  toast(res.batch+'.xlsx downloaded – '+rows.length+' request'+(rows.length>1?'s':''),5000);
+}
+function cdcmsDoneDialog(batch){
+  const d=st.data,rows=d.rows.filter(r=>r.bucket==='queue'&&r.batch===batch);
+  $('#sheet').innerHTML=`<h3 style="margin-top:0">Close ${esc(batch)}</h3>
+    <p>${rows.length} request${rows.length>1?'s':''} will be marked <b>Completed</b> and the distributors informed in the next status mail.</p>
+    <label class="small">If some failed in CDCMS, list them here – one per line: consumer number, reason (they go back to Pending)<textarea id="cdFail" placeholder="604363, consumer not found"></textarea></label>
+    <div class="err" id="cdErr"></div><div class="acts" style="border:0;justify-content:flex-end"><button class="btn" id="cdNo">Cancel</button><button class="btn green" id="cdYes">Close batch</button></div>`;
+  $('#ov').classList.add('open');
+  $('#cdNo').onclick=()=>$('#ov').classList.remove('open');
+  $('#cdYes').onclick=async()=>{
+    const failed={},bad=[];
+    $('#cdFail').value.split(/\n/).map(l=>l.trim()).filter(Boolean).forEach(l=>{const m=l.match(/^(\d+)\s*[,;:\-–]?\s*(.*)$/);
+      const r=m&&rows.find(x=>String(x.consNo)===m[1]);if(r)failed[r.id]=m[2]||'Not updated in CDCMS';else bad.push(l)});
+    if(bad.length){$('#cdErr').textContent='Not in this batch: '+bad.join(' | ');return}
+    $('#ov').classList.remove('open');
+    try{const res=await run('Closing batch…',()=>call('dashCdcmsClose',token,d.type,batch,failed));
+      toast(batch+': '+res.done+' completed'+(res.failed?', '+res.failed+' back to pending':''),6000);await loadType(d.type,true)}catch(x){}
+  };
+}
 function cp(v){return `<div class="cp"><span>${esc(v)}</span>${v?`<button class="copy" data-copy="${esc(v)}">Copy</button>`:''}</div>`}
 function detail(r){
   const t=st.data.type,acts=[];
   if(st.data.edit){
     if(r.bucket==='pending')(ACTIONS[t]||ACTIONS._).forEach(a=>acts.push(`<button class="btn ${a[2]}" data-act="${a[0]}">${a[1]}</button>`));
+    else if(r.bucket==='queue'){acts.push(`<button class="btn green" data-act="complete">${t==='DS'?'Deseeded in CDCMS':'Completed in CDCMS'}</button>`);acts.push(`<button class="btn" data-act="reopen">Back to pending</button>`)}
     else acts.push(`<button class="btn" data-act="reopen">Reopen (back to pending)</button>`);
   }
   const base=[['Request ID',r.id],['Received on',r.date],['Distributor',r.code+' – '+r.dist],['Consumer No',r.consNo],['Consumer Name',r.consName]].concat(r.fields);
@@ -199,18 +273,19 @@ function detail(r){
 function typeView(){
   const d=st.data,cnt=b=>d.rows.filter(r=>r.bucket===b).length,rows=filtered();
   const tab=(k,l)=>`<button data-a="tab" data-v="${k}" aria-pressed="${st.tab===k}">${l} (${cnt(k)})</button>`;
-  const list=rows.map(r=>{const key=r.row+'|'+r.id,open=st.open===key;return `<div class="item${open?' open':''}">
+  const Q=st.tab==='queue';
+  const list=rows.map(r=>{const key=r.row+'|'+r.id,open=st.open===key;return `<div class="item${open?' open':''}">${Q?`<div class="qrow"><input type="checkbox" data-sel="${esc(key)}" aria-label="Select ${esc(r.id)}"${st.sel.has(key)?' checked':''}>`:''}
     <button class="row" data-row="${esc(key)}" aria-expanded="${open}"><span class="d">${esc(r.date.slice(0,10))}<br>${esc(r.id)}</span>
     <span class="who"><b>${esc(r.consNo)} · ${esc(r.consName)}</b><span class="muted small">${esc(r.code)} – ${esc(r.dist)}</span></span>
-    <span class="meta">${statusChip(r)}${flagChip(r.flag)}${st.tab==='pending'&&r.days!==''?`<span class="muted small">${r.days} d</span>`:''}</span></button>
+    <span class="meta">${Q?(r.batch?`<span class="chip">${esc(r.batch)}</span>`:'<span class="chip c-amber">Not downloaded</span>'):statusChip(r)}${flagChip(r.flag)}${st.tab==='pending'&&r.days!==''?`<span class="muted small">${r.days} d</span>`:''}</span></button>${Q?'</div>':''}
     ${open?detail(r):''}</div>`}).join('');
   return bar()+`<div class="wrap"><div class="toolbar"><h2>${esc(d.name)}</h2>
-    <div class="seg" role="group" aria-label="View">${tab('pending','Pending')}${tab('returned','Returned for modification')}${tab('history','History')}</div>
+    <div class="seg" role="group" aria-label="View">${tab('pending','Pending')}${tab('queue','CDCMS queue')}${tab('returned','Returned for modification')}${tab('history','History')}</div>
     ${st.tab==='history'?`<select class="search" style="flex:0 0 auto" data-a="period"><option value="30"${st.period==='30'?' selected':''}>Last 30 days</option><option value="90"${st.period==='90'?' selected':''}>Last 90 days</option><option value="all"${st.period==='all'?' selected':''}>All</option></select>`:''}
     ${d.type==='PNG'?`<button class="btn" data-a="pngReport">CGD report (Excel + slips)</button>`:''}
     ${d.type==='DS'?`<button class="btn" data-a="dsReport">Download report (Excel + files)</button>`:''}
     <input class="search" id="q" type="search" placeholder="Search consumer no, name, distributor, Req ID" value="${esc(st.q)}"></div>
-    <div class="list">${list||`<div class="card empty muted">${st.tab==='pending'?'No pending requests.':'Nothing here.'}</div>`}</div></div>`;
+    ${Q?queueBar(d):''}<div class="list">${list||`<div class="card empty muted">${st.tab==='pending'?'No pending requests.':Q?'Nothing queued for CDCMS. Use "Queue for CDCMS" on a checked request.':'Nothing here.'}</div>`}</div></div>`;
 }
 function render(){
   const a=$('#app');
@@ -428,7 +503,11 @@ document.addEventListener('click',async e=>{
   if(k==='home')loadHome().catch(()=>{});
   else if(k==='refresh')(st.view==='type'?loadType(st.type,true):st.view==='summary'?loadSummary():loadHome(true)).catch(()=>{});
   else if(k==='open'){st.tab='pending';st.q='';st.open=null;loadType(a.dataset.v).catch(()=>{})}
-  else if(k==='tab'){st.tab=a.dataset.v;st.open=null;render()}
+  else if(k==='tab'){st.tab=a.dataset.v;st.open=null;st.sel.clear();render()}
+  else if(k==='selAll'||k==='selNew'){st.data.rows.filter(r=>r.bucket==='queue'&&(k==='selAll'||!r.batch)).forEach(r=>st.sel.add(r.row+'|'+r.id));render()}
+  else if(k==='selNone'){st.sel.clear();render()}
+  else if(k==='cdcmsXl')cdcmsDownload().catch(()=>{});
+  else if(k==='cdcmsDone')cdcmsDoneDialog(a.dataset.v);
   else if(k==='pngReport')pngReportDialog().catch(()=>{});
   else if(k==='dsReport')dsReportDialog().catch(()=>{});
   else if(k==='summary')loadSummary().catch(()=>{});
@@ -436,7 +515,7 @@ document.addEventListener('click',async e=>{
     if(!st.sf.from||!st.sf.to||st.sf.from>st.sf.to){toast('Please choose a valid period.');return}loadSummary().catch(()=>{})}
   else if(k==='logout'){try{await call('dashLogout',token)}catch(x){}setToken(null);cclear();st.sum=null;st.meta=null;st.sf=null;render()}
 });
-document.addEventListener('change',e=>{if(e.target.dataset.a==='period'){st.period=e.target.value;render()}else if(e.target.closest('.mbox')&&!e.target.closest('#sheet'))mboxChange(e)});
+document.addEventListener('change',e=>{if(e.target.dataset.sel){const k=e.target.dataset.sel;e.target.checked?st.sel.add(k):st.sel.delete(k);render();return}if(e.target.dataset.a==='period'){st.period=e.target.value;render()}else if(e.target.closest('.mbox')&&!e.target.closest('#sheet'))mboxChange(e)});
 document.addEventListener('input',e=>{if(e.target.id==='q'){st.q=e.target.value;const pos=e.target.selectionStart;render();const q=$('#q');q.focus();q.setSelectionRange(pos,pos)}});
 document.addEventListener('submit',async e=>{
   if(e.target.id!=='loginForm')return;e.preventDefault();
