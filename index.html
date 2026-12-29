@@ -156,7 +156,7 @@ function homeView(){
   const s=st.sum;if(!s)return bar()+'<div class="wrap"><p class="muted">Loading…</p></div>';
   const tiles=TYPES.map(k=>{const t=s.types[k]||{};return `<button class="card tile" data-a="open" data-v="${k}">
     <span class="t">${esc(t.name||k)}</span><span class="n">${t.error?'–':t.pending}</span>
-    <span class="muted small">${t.error?esc(t.error):`pending${t.queued?` · ${t.queued} queued for CDCMS`:''}${t.returned?` · ${t.returned} returned`:''}${t.pending?` · oldest ${t.oldest} d`:''}`}</span></button>`}).join('');
+    <span class="muted small">${t.error?esc(t.error):`pending${t.dedupe?` · ${t.dedupe} dedupe check`:''}${t.manual?` · ${t.manual} manual check`:''}${t.queued?` · ${t.queued} queued for CDCMS`:''}${t.returned?` · ${t.returned} returned`:''}${t.pending?` · oldest ${t.oldest} d`:''}`}</span></button>`}).join('');
   return bar()+`<div class="wrap"><div class="tiles"><button class="card tile sum" data-a="summary"><span><span class="t" style="font-size:17px">Summary</span><br>
     <span class="muted small">Requests received and processed in each category – filter by period, district and distributor</span></span><span class="btn primary">Open</span></button>${tiles}
     <a class="card tile" href="${esc(s.jobs)}" target="_blank" rel="noopener" style="text-decoration:none;color:inherit"><span class="t">CDCMS Pending Jobs</span>
@@ -164,7 +164,7 @@ function homeView(){
 }
 function statusChip(r){
   const m={'Received':'c-brand','Edited by distributor':'c-teal','Under Process':'c-violet','Approved':'c-green','On Hold':'c-amber',
-    'Returned for modification':'c-amber','Queued for CDCMS':'c-violet','Completed':'c-green','Already deseeded':'c-green','Rejected':'c-red'};
+    'Returned for modification':'c-amber','Queued for CDCMS':'c-violet','Manual check':'c-amber','Completed':'c-green','Already deseeded':'c-green','Rejected':'c-red'};
   return `<span class="chip ${m[r.status]||''}">${esc(r.status==='Edited by distributor'?'Edited':r.status)}</span>`;
 }
 function flagChip(f){
@@ -174,10 +174,102 @@ function flagChip(f){
 }
 function filtered(){
   const d=st.data,q=st.q.trim().toLowerCase(),cut=st.period==='all'?0:Date.now()-Number(st.period)*864e5;
-  let rows=d.rows.filter(r=>r.bucket===st.tab);
+  let rows=d.rows.filter(r=>inTab(r,st.tab));
   if(st.tab==='history'&&cut)rows=rows.filter(r=>{const p=(r.updated||r.date).split(/[- :]/);return new Date(p[2],p[1]-1,p[0])>=cut});
   if(q)rows=rows.filter(r=>[r.id,r.code,r.dist,r.consNo,r.consName,r.remarks].join(' ').toLowerCase().includes(q));
-  return st.tab==='pending'?rows:rows.slice().reverse();
+  return st.tab==='pending'||st.tab==='dedupe'?rows:rows.slice().reverse();
+}
+/* ---------- RC check (Aadhaar Deseed): download for the ration card checker, upload its result ---------- */
+const RC_OPEN=['pending','manual'];
+function rcBar(d){
+  const n=st.sel.size;
+  return `<div class="card" style="padding:12px 14px;margin-bottom:10px"><div class="acts" style="border:0;margin:0;padding:0;align-items:center">
+    <button class="btn" data-a="rcSelAll">Select all</button><button class="btn" data-a="selNone">Clear</button>
+    <button class="btn primary" data-a="rcXl"${n?'':' disabled'}>Download for RC check (${n})</button>
+    ${d.edit?`<label class="btn" style="cursor:pointer">Upload RC check result<input type="file" id="rcUp" accept=".xlsx" hidden></label>`:''}</div>
+    <p class="muted small" style="margin:8px 0 0">Download → check in the Ration Card Members userscript on the iPDS portal → upload its result Excel here. OK requests go to the CDCMS queue, the rest to Manual check. Downloading changes no status.</p></div>`;
+}
+async function rcDownload(){
+  const d=st.data,rows=d.rows.filter(r=>RC_OPEN.includes(r.bucket)&&st.sel.has(r.row+'|'+r.id));
+  if(!rows.length)return;
+  await run('Preparing Excel…',()=>loadScript(XLSX_URL));
+  const a=[['Sl','Request ID','Distributor Code','Distributor Name','Consumer No','Consumer Name','Latest Ration Card No','District – Taluka','Reason','Person #','Name to deseed']];
+  let sl=0;rows.forEach(r=>{const rc=fval(r,/^latest ration card|^new ration card/i),dt=fval(r,/^district\s*[–-]\s*taluka/i),why=fval(r,/^reason/i);
+    (r.persons.length?r.persons:[{n:'',name:''}]).forEach(p=>a.push([++sl,r.id,numOr(r.code),r.dist,numOr(r.consNo),r.consName,rc,dt,why,p.n,p.name]))});
+  const ws=XLSX.utils.aoa_to_sheet(a);ws['!cols']=[5,16,11,28,11,28,18,22,18,8,30].map(w=>({wch:w}));
+  const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,ws,'RC check');
+  const day=new Date().toLocaleDateString('en-GB').replace(/\//g,'-');
+  XLSX.writeFile(wb,'RC_check_'+day+'_'+rows.length+'req.xlsx');
+  st.sel.clear();render();toast(rows.length+' request'+(rows.length>1?'s':'')+' downloaded for RC check',5000);
+}
+async function rcUpload(f){
+  const d=st.data;
+  await run('Reading file…',()=>loadScript(XLSX_URL));
+  let aoa;
+  try{const wb=XLSX.read(await f.arrayBuffer(),{type:'array'}),sn=wb.SheetNames.find(n=>/^dashboard upload$/i.test(n.trim()));
+    if(!sn)throw new Error('Sheet "Dashboard upload" not found. Upload the result Excel from the Deseed Check.');
+    aoa=XLSX.utils.sheet_to_json(wb.Sheets[sn],{header:1,defval:'',raw:false})}catch(e){toast(e.message,7000);return}
+  const H=(aoa[0]||[]).map(h=>String(h).trim()),iId=H.indexOf('Request ID'),iRes=H.indexOf('Result'),iWhy=H.indexOf('Reason'),iChk=H.indexOf('Check result');
+  if(iId<0||iRes<0){toast('Columns "Request ID" and "Result" not found in the file.',7000);return}
+  const items=[],skip=[],seen=new Set();
+  aoa.slice(1).forEach(x=>{const id=String(x[iId]).trim();if(!id||seen.has(id))return;seen.add(id);
+    const r=d.rows.find(y=>y.id===id),res=String(x[iRes]).trim().toUpperCase();
+    if(!r){skip.push(id+' (not found)');return}
+    if(!RC_OPEN.includes(r.bucket)){skip.push(id+' (now '+r.status+')');return}
+    if(res!=='OK'&&res!=='MANUAL CHECK'){skip.push(id+' (result "'+x[iRes]+'")');return}
+    items.push({row:r.row,id,ok:res==='OK',reason:String(iWhy>-1?x[iWhy]:'').trim().slice(0,400),check:String(iChk>-1?x[iChk]:'').trim(),r})});
+  const ok=items.filter(i=>i.ok),man=items.filter(i=>!i.ok);
+  $('#sheet').innerHTML=`<h3 style="margin-top:0">Apply RC check result</h3>
+    <p><b>${ok.length}</b> → <span class="chip c-violet">Queued for CDCMS</span><br><b>${man.length}</b> → <span class="chip c-amber">Manual check</span> (reason in SO remarks)</p>
+    ${man.length?`<div class="small" style="max-height:180px;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:6px 8px;margin-bottom:8px">${man.map(i=>`<div><b>${esc(i.id)}</b> ${esc(i.r.consNo)} – ${esc(i.check)}: ${esc(i.reason)}</div>`).join('')}</div>`:''}
+    ${skip.length?`<p class="small err">Skipped ${skip.length}: ${esc(skip.join(' | '))}</p>`:''}
+    <div class="acts" style="border:0;justify-content:flex-end"><button class="btn" id="rcNo">Cancel</button><button class="btn green" id="rcYes"${items.length?'':' disabled'}>Apply</button></div>`;
+  $('#ov').classList.add('open');
+  $('#rcNo').onclick=()=>$('#ov').classList.remove('open');
+  $('#rcYes').onclick=async()=>{$('#ov').classList.remove('open');
+    try{const res=await run('Updating…',()=>call('dashRcApply',token,d.type,items.map(i=>({row:i.row,id:i.id,ok:i.ok,reason:i.reason}))));
+      toast(res.queued+' queued for CDCMS, '+res.manual+' to Manual check'+(res.skipped.length?', '+res.skipped.length+' skipped':''),7000);
+      st.sel.clear();await loadType(d.type,true)}catch(x){}};
+}
+/* ---------- Unblock / PNG: direct download from Pending + bulk Unblocked / Reject (no CDCMS queue) ---------- */
+const DIRECT=['UB','PNG'];
+const isDedupe=r=>{const b=fval(r,/^current block reason/i);return /dedupe/i.test(b)&&!/demographic/i.test(b)};
+const inTab=(r,tab)=>{const t=st.data.type;
+  if(t==='UB'&&(tab==='pending'||tab==='dedupe'))return r.bucket==='pending'&&(tab==='dedupe')===isDedupe(r);
+  return r.bucket===tab};
+const wasDownloaded=r=>/Unblock Excel downloaded/.test(r.log||'');
+const UB_REASONS=['PNG Registration Done','Not having PNG Connection'];
+const dReasonDef=()=>st.data.type==='PNG'||st.tab==='dedupe'?'PNG Registration Done':'own';
+const dReason=()=>st.dReason&&st.dReason.tab===st.data.type+st.tab?st.dReason.v:dReasonDef();
+function directBar(d){
+  const n=st.sel.size,e=d.edit&&n?'':' disabled';
+  return `<div class="card" style="padding:12px 14px;margin-bottom:10px"><div class="acts" style="border:0;margin:0;padding:0;align-items:center">
+    <button class="btn" data-a="dSelNew">Select not downloaded</button><button class="btn" data-a="rcSelAll">Select all</button><button class="btn" data-a="selNone">Clear</button>
+    <label class="small">Reason in Excel <select class="search" style="flex:0 0 auto;padding:6px 8px" data-a="dReason">${(d.type==='UB'?[['own','As chosen by distributor']]:[]).concat(UB_REASONS.map(x=>[x,x])).map(([v,l])=>`<option value="${esc(v)}"${dReason()===v?' selected':''}>${esc(l)}</option>`).join('')}</select></label>
+    <button class="btn primary" data-a="dXl"${n?'':' disabled'}>Download unblock Excel (${n})</button>
+    <button class="btn green" data-a="dBulk" data-v="complete"${e}>Mark as Unblocked (${n})</button>
+    <button class="btn danger" data-a="dBulk" data-v="reject"${e}>Reject (${n})</button></div>
+    <p class="muted small" style="margin:8px 0 0">Excel in unblock bot format, straight from this list – downloading changes no status. After the bot run, tick the requests and mark them Unblocked, or Reject with one reason for all ticked.</p></div>`;
+}
+async function directDownload(){
+  const d=st.data,rows=d.rows.filter(r=>inTab(r,st.tab)&&st.sel.has(r.row+'|'+r.id));
+  if(!rows.length)return;
+  await run('Preparing Excel…',()=>loadScript(XLSX_URL));
+  const tag='Direct '+new Date().toLocaleDateString('en-GB').replace(/\//g,'-');
+  const wb=XLSX.utils.book_new();cdcmsSheets(d.type,rows,tag,dReason()).forEach(([n,w])=>XLSX.utils.book_append_sheet(wb,w,n));
+  XLSX.writeFile(wb,(d.type==='PNG'?'PNG_unblock_':'Unblock_')+tag.slice(7)+'_'+rows.length+'.xlsx');
+  try{const res=await call('dashDirectLog',token,d.type,rows.map(r=>({row:r.row,id:r.id})),'Unblock Excel downloaded');
+    rows.forEach(r=>{const x=res.logs[r.id];if(x!=null)r.log=x});cput('list_'+d.type,d)}catch(x){}
+  st.sel.clear();render();toast(rows.length+' request'+(rows.length>1?'s':'')+' in the unblock Excel',5000);
+}
+async function directBulk(action){
+  const d=st.data,rows=d.rows.filter(r=>inTab(r,st.tab)&&st.sel.has(r.row+'|'+r.id));
+  if(!rows.length)return;
+  const label=action==='complete'?'Mark '+rows.length+' as Unblocked':'Reject '+rows.length+' request'+(rows.length>1?'s':'');
+  const remarks=await askRemarks(action,label);if(remarks===null)return;
+  try{const res=await run('Saving…',()=>call('dashBulkAct',token,d.type,rows.map(r=>({row:r.row,id:r.id})),action,remarks));
+    toast(res.done+' → '+res.status+(res.skipped.length?' · skipped: '+res.skipped.join(', '):''),7000);
+    st.sel.clear();await loadType(d.type,true)}catch(x){}
 }
 /* ---------- CDCMS queue ---------- */
 function queueBar(d){
@@ -193,13 +285,14 @@ function queueBar(d){
 }
 const fval=(r,re)=>{const f=r.fields.find(x=>re.test(x[0]));return f?f[1]:''};
 const numOr=v=>/^\d+$/.test(String(v))?Number(v):v;
-function cdcmsSheets(type,rows,batch){
+function cdcmsSheets(type,rows,batch,force){
   const ws=a=>XLSX.utils.aoa_to_sheet(a);
   if(type==='UB'||type==='PNG'){
     const data=[['Distributor Code','Consumer No','Action (B/U)','Reason','Remarks']],det=[['Request ID','Distributor Code','Distributor Name','Consumer No','Consumer Name','Batch','SO Remarks']];
     rows.forEach(r=>{let reason,rem;
       if(type==='PNG'){const cgd=fval(r,/cgd|city gas|gas distribution/i);reason='Not having PNG Connection';rem='Temporary unblock - PNG registration ('+r.id+(cgd?', '+cgd:'')+')'}
       else{reason=fval(r,/^unblock reason/i)||'Other';const other=fval(r,/^other reason/i);rem='Unblock - '+r.id+(reason==='Other'&&other?' - '+other:'')}
+      if(force&&force!=='own')reason=force;
       if(r.remarks)rem+=' - '+r.remarks;
       data.push([numOr(r.code),numOr(r.consNo),'U',reason,rem.slice(0,250)]);
       det.push([r.id,r.code,r.dist,r.consNo,r.consName,batch,r.remarks])});
@@ -253,15 +346,16 @@ function cp(v){return `<div class="cp"><span>${esc(v)}</span>${v?`<button class=
 function detail(r){
   const t=st.data.type,acts=[];
   if(st.data.edit){
-    if(r.bucket==='pending')(ACTIONS[t]||ACTIONS._).forEach(a=>acts.push(`<button class="btn ${a[2]}" data-act="${a[0]}">${a[1]}</button>`));
+    if(r.bucket==='pending'||r.bucket==='manual')(ACTIONS[t]||ACTIONS._).forEach(a=>acts.push(`<button class="btn ${a[2]}" data-act="${a[0]}">${a[1]}</button>`));
     else if(r.bucket==='queue'){acts.push(`<button class="btn green" data-act="complete">${t==='DS'?'Deseeded in CDCMS':'Completed in CDCMS'}</button>`);acts.push(`<button class="btn" data-act="reopen">Back to pending</button>`)}
     else acts.push(`<button class="btn" data-act="reopen">Reopen (back to pending)</button>`);
   }
-  const base=[['Request ID',r.id],['Received on',r.date],['Distributor',r.code+' – '+r.dist],['Consumer No',r.consNo],['Consumer Name',r.consName]].concat(r.fields);
+  const br=t==='UB'?r.fields.filter(f=>/^current block reason/i.test(f[0])):[];
+  const base=br.concat([['Request ID',r.id],['Received on',r.date],['Distributor',r.code+' – '+r.dist],['Consumer No',r.consNo],['Consumer Name',r.consName]],r.fields.filter(f=>!br.includes(f)));
   return `<div class="detail">
   <div class="sec"><h4>Request</h4><div class="kv">${base.map(f=>`<div class="k">${esc(f[0])}</div><div>${cp(f[1])}</div>`).join('')}</div></div>
-  ${r.persons.length?`<div class="sec"><h4>Persons to be deseeded (${r.persons.length})</h4><table class="p"><tr><th>#</th><th>Name</th><th>Member Sl</th><th>Aadhaar</th><th>Card check</th></tr>
-    ${r.persons.map(p=>`<tr><td>${p.n}</td><td>${cp(p.name)}</td><td>${cp(p.serial)}</td><td>${cp(p.aadhaar)}</td><td>${esc(p.check)}</td></tr>`).join('')}</table></div>`:''}
+  ${r.persons.length?`<div class="sec"><h4>Persons to be deseeded (${r.persons.length})</h4><table class="p"><tr><th>#</th><th>Name</th><th>Aadhaar</th><th>Card check</th></tr>
+    ${r.persons.map(p=>`<tr><td>${p.n}</td><td>${cp(p.name)}</td><td>${cp(p.aadhaar)}</td><td>${esc(p.check)}</td></tr>`).join('')}</table></div>`:''}
   ${r.docs.length?`<div class="sec"><h4>Documents</h4><div class="docs">${r.docs.map(x=>`<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.label)}</a>`).join('')}</div>
     <p class="muted small" style="margin:6px 0 0">Opens in Google Drive – be signed in to Google with an account that can see the form uploads.</p></div>`:''}
   ${r.checks.length?`<div class="sec"><h4>Automatic checks</h4><div class="kv">${r.checks.map(f=>`<div class="k">${esc(f[0])}</div><div style="white-space:pre-wrap">${esc(f[1])}</div>`).join('')}</div></div>`:''}
@@ -271,21 +365,21 @@ function detail(r){
   ${acts.length?`<div class="acts">${acts.join('')}</div>`:''}</div>`;
 }
 function typeView(){
-  const d=st.data,cnt=b=>d.rows.filter(r=>r.bucket===b).length,rows=filtered();
+  const d=st.data,cnt=b=>d.rows.filter(r=>inTab(r,b)).length,rows=filtered(),DR=DIRECT.includes(d.type);
   const tab=(k,l)=>`<button data-a="tab" data-v="${k}" aria-pressed="${st.tab===k}">${l} (${cnt(k)})</button>`;
-  const Q=st.tab==='queue';
-  const list=rows.map(r=>{const key=r.row+'|'+r.id,open=st.open===key;return `<div class="item${open?' open':''}">${Q?`<div class="qrow"><input type="checkbox" data-sel="${esc(key)}" aria-label="Select ${esc(r.id)}"${st.sel.has(key)?' checked':''}>`:''}
+  const Q=st.tab==='queue',RCS=d.type==='DS'&&RC_OPEN.includes(st.tab),DS2=DR&&(st.tab==='pending'||st.tab==='dedupe'),SEL=Q||RCS||DS2;
+  const list=rows.map(r=>{const key=r.row+'|'+r.id,open=st.open===key;return `<div class="item${open?' open':''}">${SEL?`<div class="qrow"><input type="checkbox" data-sel="${esc(key)}" aria-label="Select ${esc(r.id)}"${st.sel.has(key)?' checked':''}>`:''}
     <button class="row" data-row="${esc(key)}" aria-expanded="${open}"><span class="d">${esc(r.date.slice(0,10))}<br>${esc(r.id)}</span>
     <span class="who"><b>${esc(r.consNo)} · ${esc(r.consName)}</b><span class="muted small">${esc(r.code)} – ${esc(r.dist)}</span></span>
-    <span class="meta">${Q?(r.batch?`<span class="chip">${esc(r.batch)}</span>`:'<span class="chip c-amber">Not downloaded</span>'):statusChip(r)}${flagChip(r.flag)}${st.tab==='pending'&&r.days!==''?`<span class="muted small">${r.days} d</span>`:''}</span></button>${Q?'</div>':''}
+    <span class="meta">${Q?(r.batch?`<span class="chip">${esc(r.batch)}</span>`:'<span class="chip c-amber">Not downloaded</span>'):statusChip(r)}${DS2&&wasDownloaded(r)?'<span class="chip c-violet">Downloaded</span>':''}${flagChip(r.flag)}${st.tab==='pending'&&r.days!==''?`<span class="muted small">${r.days} d</span>`:''}</span></button>${SEL?'</div>':''}
     ${open?detail(r):''}</div>`}).join('');
   return bar()+`<div class="wrap"><div class="toolbar"><h2>${esc(d.name)}</h2>
-    <div class="seg" role="group" aria-label="View">${tab('pending','Pending')}${tab('queue','CDCMS queue')}${tab('returned','Returned for modification')}${tab('history','History')}</div>
+    <div class="seg" role="group" aria-label="View">${tab('pending','Pending')}${d.type==='UB'?tab('dedupe','PNG / Mobile dedupe'):''}${d.type==='DS'?tab('manual','Manual check'):''}${!DR||cnt('queue')||Q?tab('queue','CDCMS queue'):''}${tab('returned','Returned for modification')}${tab('history','History')}</div>
     ${st.tab==='history'?`<select class="search" style="flex:0 0 auto" data-a="period"><option value="30"${st.period==='30'?' selected':''}>Last 30 days</option><option value="90"${st.period==='90'?' selected':''}>Last 90 days</option><option value="all"${st.period==='all'?' selected':''}>All</option></select>`:''}
     ${d.type==='PNG'?`<button class="btn" data-a="pngReport">CGD report (Excel + slips)</button>`:''}
     ${d.type==='DS'?`<button class="btn" data-a="dsReport">Download report (Excel + files)</button>`:''}
     <input class="search" id="q" type="search" placeholder="Search consumer no, name, distributor, Req ID" value="${esc(st.q)}"></div>
-    ${Q?queueBar(d):''}<div class="list">${list||`<div class="card empty muted">${st.tab==='pending'?'No pending requests.':Q?'Nothing queued for CDCMS. Use "Queue for CDCMS" on a checked request.':'Nothing here.'}</div>`}</div></div>`;
+    ${Q?queueBar(d):RCS?rcBar(d):DS2?directBar(d):''}<div class="list">${list||`<div class="card empty muted">${st.tab==='pending'?'No pending requests.':st.tab==='dedupe'?'No PNG / Mobile dedupe requests.':st.tab==='manual'?'Nothing waiting for manual check.':Q?'Nothing queued for CDCMS. Use "Queue for CDCMS" on a checked request.':'Nothing here.'}</div>`}</div></div>`;
 }
 function render(){
   const a=$('#app');
@@ -382,9 +476,9 @@ async function buildDsReport(o){
       const a=XLSX.utils.encode_cell({r:i+1,c:c0+DOCS.length});if(o.files&&ws[a]&&ws[a].v)ws[a].l={Target:'Files/'+r.id.replace(/[^\w-]+/g,'_')+'/',Tooltip:'Open folder of this request'};
     });
     ws['!cols']=[5,14,16,12,11,28,11,26,18,18,14,18,24,8,14,28,16,22,22,22,20,18,12].map(w=>({wch:w}));
-    const wp=XLSX.utils.aoa_to_sheet([['Sl','Request ID','Distributor Code','Distributor','Consumer No','Consumer Name','Latest RC No','Person #','Name','Member Sl (old card)','Aadhaar (digits)','Reason','Status']]
-      .concat(res.persons.map((p,i)=>[i+1,p.id,p.code,p.dist,p.consNo,p.consName,p.newRc,p.n,p.name,p.serial,p.aadhaar,p.reason,p.status])));
-    wp['!cols']=[5,14,11,28,11,26,18,8,26,14,12,18,14].map(w=>({wch:w}));
+    const wp=XLSX.utils.aoa_to_sheet([['Sl','Request ID','Distributor Code','Distributor','Consumer No','Consumer Name','Latest RC No','Person #','Name','Aadhaar (digits)','Reason','Status']]
+      .concat(res.persons.map((p,i)=>[i+1,p.id,p.code,p.dist,p.consNo,p.consName,p.newRc,p.n,p.name,p.aadhaar,p.reason,p.status])));
+    wp['!cols']=[5,14,11,28,11,26,18,8,26,12,18,14].map(w=>({wch:w}));
     const wb=XLSX.utils.book_new();XLSX.utils.book_append_sheet(wb,ws,'Requests');XLSX.utils.book_append_sheet(wb,wp,'Persons');
     const tag=dmy(o.from)+'_to_'+dmy(o.to),zip=new JSZip();
     zip.file('Aadhaar_Deseed_Report_'+tag+'.xlsx',XLSX.write(wb,{bookType:'xlsx',type:'array'}));
@@ -506,6 +600,11 @@ document.addEventListener('click',async e=>{
   else if(k==='tab'){st.tab=a.dataset.v;st.open=null;st.sel.clear();render()}
   else if(k==='selAll'||k==='selNew'){st.data.rows.filter(r=>r.bucket==='queue'&&(k==='selAll'||!r.batch)).forEach(r=>st.sel.add(r.row+'|'+r.id));render()}
   else if(k==='selNone'){st.sel.clear();render()}
+  else if(k==='rcSelAll'){filtered().forEach(r=>st.sel.add(r.row+'|'+r.id));render()}
+  else if(k==='rcXl')rcDownload().catch(()=>{});
+  else if(k==='dSelNew'){filtered().filter(r=>!wasDownloaded(r)).forEach(r=>st.sel.add(r.row+'|'+r.id));render()}
+  else if(k==='dXl')directDownload().catch(()=>{});
+  else if(k==='dBulk')directBulk(a.dataset.v).catch(()=>{});
   else if(k==='cdcmsXl')cdcmsDownload().catch(()=>{});
   else if(k==='cdcmsDone')cdcmsDoneDialog(a.dataset.v);
   else if(k==='pngReport')pngReportDialog().catch(()=>{});
@@ -515,7 +614,7 @@ document.addEventListener('click',async e=>{
     if(!st.sf.from||!st.sf.to||st.sf.from>st.sf.to){toast('Please choose a valid period.');return}loadSummary().catch(()=>{})}
   else if(k==='logout'){try{await call('dashLogout',token)}catch(x){}setToken(null);cclear();st.sum=null;st.meta=null;st.sf=null;render()}
 });
-document.addEventListener('change',e=>{if(e.target.dataset.sel){const k=e.target.dataset.sel;e.target.checked?st.sel.add(k):st.sel.delete(k);render();return}if(e.target.dataset.a==='period'){st.period=e.target.value;render()}else if(e.target.closest('.mbox')&&!e.target.closest('#sheet'))mboxChange(e)});
+document.addEventListener('change',e=>{if(e.target.id==='rcUp'){const f=e.target.files[0];e.target.value='';if(f)rcUpload(f).catch(()=>{});return}if(e.target.dataset.sel){const k=e.target.dataset.sel;e.target.checked?st.sel.add(k):st.sel.delete(k);render();return}if(e.target.dataset.a==='dReason'){st.dReason={tab:st.data.type+st.tab,v:e.target.value};return}if(e.target.dataset.a==='period'){st.period=e.target.value;render()}else if(e.target.closest('.mbox')&&!e.target.closest('#sheet'))mboxChange(e)});
 document.addEventListener('input',e=>{if(e.target.id==='q'){st.q=e.target.value;const pos=e.target.selectionStart;render();const q=$('#q');q.focus();q.setSelectionRange(pos,pos)}});
 document.addEventListener('submit',async e=>{
   if(e.target.id!=='loginForm')return;e.preventDefault();
